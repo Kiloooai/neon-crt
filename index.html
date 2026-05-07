@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Neon CRT — interactive cathode-ray tube simulation</title>
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body { background:#050505; color:#ccc; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; overflow:hidden; }
+    canvas { display:block; width:100vw; height:100vh; }
+    #ui {
+      position:absolute; top:10px; left:10px; width:300px;
+      background:rgba(10,10,20,0.85); border:1px solid #444;
+      border-radius:6px; padding:12px; font-size:13px;
+      box-shadow:0 0 10px rgba(0,255,255,0.15);
+    }
+    h2 { margin:0 0 8px 0; font-size:16px; color:#0ff; text-shadow:0 0 8px #0ff; }
+    .row { display:flex; justify-content:space-between; margin:6px 0; }
+    label { color:#aaa; }
+    input[type="range"] { width:180px; }
+    .val { color:#0f0; min-width:40px; text-align:right; }
+    button {
+      width:100%; margin:4px 0; padding:8px; background:#111; color:#0ff;
+      border:1px solid #0ff; border-radius:4px; cursor:pointer; font-size:13px;
+      box-shadow:0 0 6px rgba(0,255,255,0.3);
+    }
+    button:hover { background:#022; }
+    #stats {
+      position:absolute; top:10px; right:10px;
+      background:rgba(10,10,20,0.85); border:1px solid #444;
+      border-radius:6px; padding:10px 14px; font-size:12px;
+      box-shadow:0 0 10px rgba(0,255,255,0.15);
+    }
+    #hint {
+      position:absolute; bottom:10px; left:0; right:0; text-align:center;
+      font-size:12px; color:#666; pointer-events:none;
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <h2>Neon CRT</h2>
+  <div class="row"><label>Scan rate</label><input id="scan" type="range" min="10" max="120" value="60"><span class="val" id="v-scan">60</span></div>
+  <div class="row"><label>Horizontal hold</label><input id="hhold" type="range" min="80" max="120" value="100"><span class="val" id="v-hhold">100</span></div>
+  <div class="row"><label>Brightness</label><input id="bright" type="range" min="0" max="100" value="70"><span class="val" id="v-bright">70</span></div>
+  <div class="row"><label>Persistence</label><input id="persist" type="range" min="1" max="50" value="15"><span class="val" id="v-persist">15</span></div>
+  <div class="row"><label>Focus</label><input id="focus" type="range" min="1" max="20" value="8"><span class="val" id="v-focus">8</span></div>
+  <div class="row"><label>Color mode</label><input id="colorMode" type="range" min="0" max="3" value="0"><span class="val" id="v-colorMode">0</span></div>
+  <button id="clear">Clear Phosphor</button>
+  <button id="random">Random Noise</button>
+</div>
+<div id="stats">
+  FPS: <span id="fps">0</span><br>
+  Beam: <span id="beamPos">0,0</span><br>
+  Scan line: <span id="scanLine">0</span>
+</div>
+<div id="hint">Move mouse to draw • Drag to deflect beam continuously • Right‑click to clear</div>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  let W, H;
+  const resize = () => { W=canvas.width=innerWidth; H=canvas.height=innerHeight; };
+  resize();
+  window.addEventListener('resize', resize);
+
+  // CRT parameters
+  const params = {
+    scanRate: 60,         // Hz (lines per second)
+    hHold: 1.0,           // horizontal frequency multiplier
+    brightness: 0.7,
+    persistence: 0.15,    // decay per frame (0-1)
+    focus: 8,             // beam width in pixels
+    colorMode: 0,         // 0=green,1=amber,2=cyan,3=magenta
+  };
+
+  // Beam state
+  let beam = { x:0, y:0, active:false, intensity:0 };
+  const scanLine = 0; // current line being drawn (0..H-1)
+  let scanProgress = 0; // 0..W within current line
+  let lastTime = performance.now();
+  let frameCount = 0, fpsAccum=0;
+
+  // Phosphor buffer: store accumulated brightness per pixel; will decay each frame
+  // Use a simplified approach: draw to an offscreen canvas and apply fade
+  const off = document.createElement('canvas');
+  off.width = W; off.height = H;
+  const octx = off.getContext('2d');
+
+  // UI bindings
+  const bind = (id, target, prop, transform=v=>v) => {
+    const el = document.getElementById(id);
+    el.addEventListener('input', () => {
+      target[prop] = transform(parseFloat(el.value));
+      document.getElementById('v-'+id).textContent = el.value;
+    });
+  };
+  bind('scan', params, 'scanRate', v=>v);
+  bind('hhold', params, 'hHold', v=>v/100);
+  bind('bright', params, 'brightness', v=>v/100);
+  bind('persist', params, 'persistence', v=>v/100);
+  bind('focus', params, 'focus', v=>v);
+  bind('colorMode', params, 'colorMode', v=>Math.round(v));
+
+  document.getElementById('clear').onclick = () => {
+    octx.fillStyle = '#050505';
+    octx.fillRect(0,0,W,H);
+  };
+  document.getElementById('random').onclick = () => {
+    // Add random noise on the phosphor (static)
+    const img = octx.getImageData(0,0,W,H);
+    const d = img.data;
+    for(let i=0;i<d.length;i+=4) {
+      const rnd = Math.random();
+      if(rnd > 0.95) {
+        const v = Math.floor(255*rnd);
+        d[i] = v; d[i+1]=v; d[i+2]=v;
+      }
+    }
+    octx.putImageData(img,0,0);
+  };
+
+  // Mouse interaction: either draw with beam or deflect
+  let mouse = { x:W/2, y:H/2, down:false };
+  canvas.addEventListener('mousemove', e => {
+    mouse.x = e.clientX; mouse.y = e.clientY;
+    if(e.buttons===1) mouse.down = true; else mouse.down = false;
+  });
+  canvas.addEventListener('mousedown', e => {
+    if(e.button===0) mouse.down = true;
+    if(e.button===2) {
+      e.preventDefault();
+      octx.fillStyle = '#050505';
+      octx.fillRect(0,0,W,H);
+    }
+  });
+  window.addEventListener('mouseup', () => mouse.down=false);
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+  // Get beam color based on mode
+  const beamColor = () => {
+    switch(params.colorMode) {
+      case 0: return 'rgb(0,255,0)';   // green (classic)
+      case 1: return 'rgb(255,200,0)'; // amber
+      case 2: return 'rgb(0,255,255)'; // cyan
+      case 3: return 'rgb(255,0,255)'; // magenta
+    }
+  };
+
+  function update(dt) {
+    // Advance scan line
+    const lineAdvance = params.scanRate * dt * H; // fraction of screen height per second? Actually scanRate is lines per second across entire width? Simpler: lines per second = scanRate, so time per line = 1/scanRate. But we have H lines total, so frame time = H/scanRate.
+    // Actually easier: treat scan like a radar: horizontal sweep per line, then retrace. We'll simulate a single beam moving across screen.
+    // Let's track beam position (sx,sy) in pixel coordinates
+    // Horizontal sweep: x goes 0->W at velocity proportional to hHold*scanRate? Actually horizontal frequency is fixed by scanRate (lines per second). We'll move beam horizontally.
+  }
+
+  // Actually simpler: simulate a raster scan: beam moves left->right, then jumps down one line, repeats.
+  // At scanRate lines per second, each line takes dt_line = 1/scanRate seconds.
+  // In each frame (dt), we move beam horizontally by (dt / dt_line) * W pixels.
+  // When beam.x >= W, reset to 0 and increment scanLine.
+  // When scanLine >= H, reset to 0.
+  let lineProgress = 0; // pixels from left
+
+  function update(dt) {
+    const pxPerLine = W;
+    const lineTime = 1/params.scanRate; // seconds per line
+    const speed = pxPerLine / lineTime; // pixels per second
+
+    const advance = speed * dt * params.hHold;
+    lineProgress += advance;
+
+    // Wrap and increment line
+    while(lineProgress >= W) {
+      lineProgress -= W;
+      scanLine = (scanLine + 1) % H;
+    }
+
+    // Beam position in pixel coordinates (before drawing)
+    beam.x = lineProgress;
+    beam.y = scanLine;
+
+    // If mouse down, override beam position to follow mouse
+    if(mouse.down) {
+      beam.x = mouse.x;
+      beam.y = mouse.y;
+    }
+
+    // Beam intensity: draw regardless (but if not drawing, it's a faint scanning line)
+    beam.intensity = 1.0;
+
+    // Stats
+    document.getElementById('beamPos').textContent = `${Math.round(beam.x)},${Math.round(beam.y)}`;
+    document.getElementById('scanLine').textContent = scanLine;
+  }
+
+  function draw() {
+    // Fade phosphor
+    octx.fillStyle = `rgba(5,5,5,${params.persistence})`;
+    octx.fillRect(0,0,W,H);
+
+    // Draw current beam spot onto offscreen canvas
+    const col = beamColor();
+    octx.fillStyle = col;
+    octx.shadowBlur = params.focus;
+    octx.shadowColor = col;
+    octx.globalAlpha = params.brightness;
+
+    octx.beginPath();
+    octx.arc(beam.x, beam.y, Math.max(2, params.focus/2), 0, Math.PI*2);
+    octx.fill();
+
+    octx.globalAlpha = 1;
+    octx.shadowBlur = 0;
+
+    // Composite offscreen canvas onto main canvas
+    ctx.clearRect(0,0,W,H);
+    ctx.drawImage(off,0,0);
+
+    // Optional: draw reticle or grid overlay faint
+    ctx.strokeStyle = 'rgba(0,50,50,0.2)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for(let y=0; y<H; y+=40) { ctx.moveTo(0,y); ctx.lineTo(W,y); }
+    for(let x=0; x<W; x+=40) { ctx.moveTo(x,0); ctx.lineTo(x,H); }
+    ctx.stroke();
+
+    // Stats
+    document.getElementById('fps').textContent = frameCount;
+  }
+
+  function loop(now) {
+    const dt = (now - lastTime)/1000;
+    lastTime = now;
+
+    // FPS
+    frameCount++;
+    fpsAccum += dt;
+    if(fpsAccum >= 1) {
+      document.getElementById('fps').textContent = frameCount;
+      frameCount = 0;
+      fpsAccum = 0;
+    }
+
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
